@@ -89,12 +89,16 @@ class TRTDetector(object):
         self._out_shape = tuple(self.engine.get_binding_shape(out_idx))
 
     # ------------------------------------------------------------------
-    # Pre-processing
+    # Pre-processing (Accelerated)
     # ------------------------------------------------------------------
     def _preprocess(self, frame):
-        """Resize + pad (letterbox) + normalise to [0,1] CHW float32."""
+        """Fast resize + pad (letterbox) + normalise using OpenCV C++ NEON."""
         ih, iw = frame.shape[:2]
-        scale = min(self.imgsz / iw, self.imgsz / ih)
+        if ih == self.imgsz and iw == self.imgsz:
+            blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, (self.imgsz, self.imgsz), swapRB=True, crop=False)
+            return blob, 1.0, 0, 0
+
+        scale = min(self.imgsz / float(iw), self.imgsz / float(ih))
         nw, nh = int(iw * scale), int(ih * scale)
         resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
 
@@ -102,94 +106,51 @@ class TRTDetector(object):
         dx, dy = (self.imgsz - nw) // 2, (self.imgsz - nh) // 2
         canvas[dy:dy + nh, dx:dx + nw] = resized
 
-        blob = canvas[:, :, ::-1].astype(np.float32) / 255.0  # BGR -> RGB, 0-1
-        blob = blob.transpose(2, 0, 1)  # HWC -> CHW
-        blob = np.ascontiguousarray(blob[np.newaxis, ...])  # add batch dim
+        blob = cv2.dnn.blobFromImage(canvas, 1.0 / 255.0, (self.imgsz, self.imgsz), swapRB=True, crop=False)
         return blob, scale, dx, dy
 
     # ------------------------------------------------------------------
-    # Post-processing
+    # Post-processing (Accelerated with cv2.dnn.NMSBoxes)
     # ------------------------------------------------------------------
-    @staticmethod
-    def _xywh_to_xyxy(boxes):
-        """Convert (cx, cy, w, h) to (x1, y1, x2, y2)."""
-        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        x1 = cx - w / 2.0
-        y1 = cy - h / 2.0
-        x2 = cx + w / 2.0
-        y2 = cy + h / 2.0
-        return np.stack([x1, y1, x2, y2], axis=1)
-
-    @staticmethod
-    def _nms(boxes, scores, iou_thr):
-        """Pure-numpy NMS."""
-        x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        areas = (x2 - x1) * (y2 - y1)
-        order = scores.argsort()[::-1]
-        keep = []
-        while order.size > 0:
-            i = order[0]
-            keep.append(i)
-            xx1 = np.maximum(x1[i], x1[order[1:]])
-            yy1 = np.maximum(y1[i], y1[order[1:]])
-            xx2 = np.minimum(x2[i], x2[order[1:]])
-            yy2 = np.minimum(y2[i], y2[order[1:]])
-            inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-            iou = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
-            inds = np.where(iou <= iou_thr)[0]
-            order = order[inds + 1]
-        return np.array(keep, dtype=np.intp)
-
     def _postprocess(self, raw, scale, dx, dy, orig_h, orig_w):
-        """Decode YOLOv11 output tensor into a list of Detection objects.
-
-        YOLOv11 output shape: (1, 4+num_classes, num_predictions)
-        Transposed to (num_predictions, 4+num_classes).
-        """
-        # raw shape: (1, 4+C, N) -> (N, 4+C)
+        """Decode YOLOv11 output tensor into a list of Detection objects."""
         preds = raw.reshape(self._out_shape)
         if preds.ndim == 3:
             preds = preds[0]  # remove batch
         preds = preds.T  # (4+C, N) -> (N, 4+C)
 
-        num_classes = preds.shape[1] - 4
         boxes_xywh = preds[:, :4]
         class_scores = preds[:, 4:]
 
-        # Per-row max class
         class_ids = class_scores.argmax(axis=1)
         confidences = class_scores[np.arange(len(class_ids)), class_ids]
 
-        # Confidence filter
         mask = confidences >= self.conf
+        if not np.any(mask):
+            return []
+
         boxes_xywh = boxes_xywh[mask]
         confidences = confidences[mask]
         class_ids = class_ids[mask]
 
-        if len(boxes_xywh) == 0:
+        # Convert cx, cy, w, h to top-left x, y, w, h for cv2.dnn.NMSBoxes
+        boxes_tlwh = []
+        for i in range(len(boxes_xywh)):
+            cx, cy, w, h = boxes_xywh[i]
+            boxes_tlwh.append([int(cx - w / 2.0), int(cy - h / 2.0), int(w), int(h)])
+
+        indices = cv2.dnn.NMSBoxes(boxes_tlwh, confidences.tolist(), self.conf, self.iou)
+        if len(indices) == 0:
             return []
 
-        boxes_xyxy = self._xywh_to_xyxy(boxes_xywh)
-
-        # NMS per class
-        keep_all = []
-        for cls_id in np.unique(class_ids):
-            cls_mask = class_ids == cls_id
-            cls_boxes = boxes_xyxy[cls_mask]
-            cls_scores = confidences[cls_mask]
-            indices = np.where(cls_mask)[0]
-            k = self._nms(cls_boxes, cls_scores, self.iou)
-            keep_all.extend(indices[k].tolist())
-
         detections = []
-        for idx in keep_all:
-            x1, y1, x2, y2 = boxes_xyxy[idx]
-            # Undo letterbox: subtract padding, then unscale
-            x1 = (x1 - dx) / scale
-            y1 = (y1 - dy) / scale
-            x2 = (x2 - dx) / scale
-            y2 = (y2 - dy) / scale
-            # Clip to frame
+        for idx in indices.flatten():
+            cx, cy, w, h = boxes_xywh[idx]
+            x1 = (cx - w / 2.0 - dx) / scale
+            y1 = (cy - h / 2.0 - dy) / scale
+            x2 = (cx + w / 2.0 - dx) / scale
+            y2 = (cy + h / 2.0 - dy) / scale
+
             x1 = float(max(0, min(x1, orig_w)))
             y1 = float(max(0, min(y1, orig_h)))
             x2 = float(max(0, min(x2, orig_w)))
@@ -197,8 +158,8 @@ class TRTDetector(object):
 
             cls_id = int(class_ids[idx])
             cls_name = self.CLASS_NAMES.get(cls_id, "class_{}".format(cls_id))
-            detections.append(Detection(cls_name, float(confidences[idx]),
-                                        (x1, y1, x2, y2)))
+            detections.append(Detection(cls_name, float(confidences[idx]), (x1, y1, x2, y2)))
+
         return detections
 
     # ------------------------------------------------------------------
@@ -211,9 +172,8 @@ class TRTDetector(object):
         orig_h, orig_w = frame.shape[:2]
         blob, scale, dx, dy = self._preprocess(frame)
 
-        # Copy input to device
-        np.copyto(self._inputs[0], blob.ravel())
-        cuda.memcpy_htod_async(self._d_inputs[0], self._inputs[0], self._stream)
+        # Copy input directly to device without extra host copy
+        cuda.memcpy_htod_async(self._d_inputs[0], blob, self._stream)
 
         # Run inference
         self.context.execute_async_v2(

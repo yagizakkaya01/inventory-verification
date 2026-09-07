@@ -44,6 +44,8 @@ runs/
 wandb/
 lightning_logs/
 *.log
+error.txt/
+error.txt
 
 # --- Benchmark artifacts ---
 benchmarks/results/
