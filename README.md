@@ -40,6 +40,19 @@ OAK-D frame
   → overlay + log
 ```
 
+Two runtimes share this design:
+
+| | Desktop (dev / demo) | Jetson Nano (edge) |
+|---|---|---|
+| Entry point | `src/pipeline/run.py` | `src/pipeline/run_jetson.py` |
+| Detector | YOLO11s via Ultralytics (PyTorch) | YOLO11n **TensorRT FP16** engine via `src/detection/trt_detector.py` |
+| Python | 3.11 | 3.6 (JetPack 4.6.4 system Python) |
+| Dependencies | PyTorch, Ultralytics | TensorRT, PyCUDA, OpenCV, NumPy — no PyTorch / Ultralytics |
+
+The Jetson path is self-contained: preprocessing (`cv2.dnn.blobFromImage`),
+box decode and NMS (`cv2.dnn.NMSBoxes`) run without Ultralytics, and the state
+layer is re-implemented Python-3.6-compatible inside `run_jetson.py`.
+
 ## Results
 
 **Detection** — held-out test set (45 images, never seen in training):
@@ -55,6 +68,18 @@ OAK-D frame
 confidence (0.30) the rifle is found in 38/38 test frames.
 
 **Inference:** 3.5 ms/frame on an RTX 4070 Laptop GPU (~285 FPS raw model).
+
+**Model variants** — same dataset and test split:
+
+| model | used on | test mAP@50 | mAP@50-95 | tufek | tabanca | sarjor |
+|-------|---------|------------:|----------:|------:|--------:|-------:|
+| YOLO11s | desktop | **0.94** | 0.79 | 0.90 | 0.99 | 0.92 |
+| YOLO11n | Jetson Nano (FP16) | 0.89 | 0.77 | 0.75 | 0.99 | 0.91 |
+
+YOLO11n (`configs/train_nano.yaml`, 150 epochs) is the smaller variant sized
+for the Nano's 128-core Maxwell GPU; the accuracy cost falls almost entirely on
+the rifle class. Numbers are the PyTorch FP32 weights; FP16 engine accuracy and
+on-device FPS are still to be recorded in `benchmarks/results/`.
 
 **System level** (`scripts/eval_system.py`, detector + verifier on the raw
 captures): **OK-vs-error 97.8%**, exact verdict type 85.9%. The gap is the
@@ -99,59 +124,86 @@ python -m scripts.eval_system --split test
 `configs/pipeline.yaml` sets the source, model, smoothing window and the
 expected layout.
 
-## Jetson Deployment (JetPack 4.6.4)
+## Jetson Nano deployment (JetPack 4.6.4, TensorRT FP16)
 
-Deploys using the Jetson Nano's **native TensorRT** (FP16) with the system
-Python 3.6 — no PyTorch or Ultralytics needed on the device.
+Target: Jetson Nano Developer Kit (P3450) — JetPack 4.6.4 / L4T 32.7.4, CUDA
+10.2, TensorRT 8.2, system Python 3.6. The model runs as a **TensorRT FP16**
+engine; no PyTorch or Ultralytics is installed on the device. The OAK-D goes
+into one of the Nano's USB 3.0 (Type-A) ports.
 
-**On your Windows PC** — export to ONNX (already done if you have `best.onnx`):
+**On the PC** — export the YOLO11n weights to ONNX (engines are built on the
+target, so only the `.onnx` is copied over):
+
 ```powershell
-python -m src.edge.export_onnx --weights models\checkpoints\inventory-yolo11s\weights\best.pt --simplify
+python -m src.detection.train --config configs\train_nano.yaml   # optional, trains YOLO11n
+python -m src.edge.export_onnx --weights <yolo11n-run>\weights\best.pt --simplify
+# copy the result to the repo root on the Jetson as best_nano.onnx
 ```
 
-**On the Jetson Nano:**
+**On the Jetson:**
+
 ```bash
-# 1. Clone the repo and run the setup script
 git clone https://github.com/yagizakkaya01/inventory-verification.git
 cd inventory-verification
-bash scripts/setup_jetson.sh
+bash scripts/setup_jetson.sh      # apt deps, requirements-jetson.txt, OAK-D udev rule
 
-# 2. Copy best.onnx from your PC into the weights folder
-#    (use scp, USB stick, etc.)
-mkdir -p models/checkpoints/inventory-yolo11s/weights/
+# 1. build the FP16 engine on the Nano's GPU (5–15 min)
+bash build_nano.sh                # = python3 scripts/build_engine.py best_nano.onnx best_nano.engine
 
-# 3. Build the TensorRT FP16 engine (runs on the Jetson GPU — takes a few minutes)
-/usr/src/tensorrt/bin/trtexec \
-  --onnx=models/checkpoints/inventory-yolo11s/weights/best.onnx \
-  --saveEngine=models/checkpoints/inventory-yolo11s/weights/best.engine \
-  --fp16
-
-# 4. Run the live pipeline
-python3 -m src.pipeline.run_jetson --config configs/jetson.yaml
+# 2. run the live pipeline
+python3 -m src.pipeline.run_jetson --config configs/jetson_nano.yaml
+#   --no-window  for headless runs
 ```
+
+| file | purpose |
+|------|---------|
+| `scripts/build_engine.py` | ONNX → TensorRT engine with the TRT 8.2 Python API, FP16 flag, 2 GB workspace |
+| `configs/jetson_nano.yaml` | runtime config: YOLO11n engine, 640×640 OAK-D input, conf 0.35 |
+| `configs/jetson.yaml` | same pipeline with the larger YOLO11s engine (1280×720 input) |
+| `requirements-jetson.txt` | Python 3.6 runtime deps (OpenCV, NumPy, PyYAML, DepthAI, PyCUDA) |
+| `install_pycuda.sh` | builds PyCUDA against JetPack's CUDA and persists the CUDA paths in `~/.bashrc` — use if `pip3 install pycuda` fails in the setup script |
+| `fix_camera.sh` | reapplies the OAK-D udev rule and checks the camera is visible to DepthAI |
+
+`trtexec --onnx=... --saveEngine=... --fp16` produces an equivalent engine if
+you prefer the TensorRT CLI.
+
+## Depth (OAK-D stereo) — explored, not used
+
+`scripts/depth_probe.py` captures RGB + stereo depth aligned to RGB and samples
+the median depth inside each detection box. Finding: passive stereo returns
+**no depth on the small, dark, low-texture replica objects** — they show up as
+holes in the depth map — while the white work surface is measured fine. Depth
+is therefore useful for locating the surface plane / ROI, not for the objects
+themselves, and the pipeline stays RGB-only.
 
 ## Repository layout
 
 ```
 configs/     dataset / training / runtime YAML
 src/
-  detection/ YOLO wrapper + training entrypoint
+  detection/ YOLO wrapper + training entrypoint · trt_detector.py (Jetson, no Ultralytics)
   state/     temporal smoothing · verifier · state machine
-  pipeline/  real-time loop + camera sources (webcam / OAK-D)
+  pipeline/  run.py (desktop) · run_jetson.py (Jetson, Python 3.6) · camera sources
   edge/      ONNX / TensorRT / OAK-D blob export
   utils/     typed config
-scripts/     capture, Label Studio bootstrap loop, dataset build, system eval
+scripts/     capture, Label Studio bootstrap loop, dataset build, system eval,
+             build_engine.py + setup_jetson.sh (Jetson), depth_probe.py
 benchmarks/  FPS / latency harness
 tests/       state-logic unit tests
-docs/        plan · setup · scenarios · metrics · dataset
+docs/        plan · setup · scenarios · metrics · dataset · labeling
+build_nano.sh, install_pycuda.sh, fix_camera.sh   Jetson helpers
+requirements-jetson.txt                           Jetson runtime deps
 ```
 
 ## Status / next
 
 - [x] Data collection, labelling, detector (test mAP@50 0.94)
 - [x] Temporal smoothing + state machine + verifier, real-time loop
-- [ ] Edge deployment — TensorRT INT8, OAK-D `.blob` — and post-quantization
-      accuracy / FPS comparison
+- [x] Jetson Nano deployment path — YOLO11n, native TensorRT **FP16**, Python 3.6,
+      no PyTorch / Ultralytics on the device
+- [x] OAK-D stereo depth explored (not usable on the objects — see above)
+- [ ] On-device FPS / latency and FP16-engine mAP in `benchmarks/results/`
+- [ ] OAK-D `.blob` (inference on the camera's Myriad X)
 - [ ] Open-set handling for unexpected objects
 
 Timeline and design notes: [docs/plan.md](docs/plan.md),
@@ -164,4 +216,5 @@ Timeline and design notes: [docs/plan.md](docs/plan.md),
   annotation; the bootstrap loop in [docs/labeling.md](docs/labeling.md) drives
   it from `scripts/`
 - [DepthAI](https://github.com/luxonis/depthai) (Luxonis) — OAK-D camera
+- NVIDIA TensorRT · PyCUDA — Jetson Nano FP16 inference
 - OpenCV · PyTorch

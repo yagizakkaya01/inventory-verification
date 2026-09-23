@@ -21,13 +21,13 @@ Run the 10 test scenarios (`docs/scenarios.md`), N repeats each.
 
 ## Edge (deployment)
 
-Per target (desktop GPU / Jetson / OAK-D) and precision (FP32 / FP16 / INT8):
+Per target (desktop GPU / Jetson / OAK-D) and precision (FP32 / FP16 — the Jetson engine is FP16):
 
 | Metric | How |
 |--------|-----|
 | FPS (mean) | `benchmarks/benchmark.py` |
 | latency p50 / p95 (ms) | same |
 | mAP after quantization | `.val()` on the exported engine |
-| accuracy drop | mAP(FP32) − mAP(INT8) |
+| accuracy drop | mAP(FP32) − mAP(FP16) |
 
 Results land in `benchmarks/results/*.json`; summarize as one table in the report.

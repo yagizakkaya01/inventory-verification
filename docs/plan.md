@@ -6,7 +6,7 @@
 | 3-6 | Data collection + labeling | ~300 images, 70/20/10 split, Roboflow project |
 | 7-10 | YOLO training + accuracy | fine-tuned `best.pt`, mAP / P / R recorded |
 | 11-14 | State machine + temporal smoothing + real-time | `src/pipeline/run.py` live on webcam |
-| 15-17 | Edge deployment + benchmark | TensorRT/INT8 engine, OAK-D blob, `benchmarks/results/` |
+| 15-17 | Edge deployment + benchmark | TensorRT FP16 engine (Jetson Nano), OAK-D blob, `benchmarks/results/` |
 | 18-20 | Error-scenario testing, docs, demo video | test report, README, demo clip |
 
 ## Milestones / gates
@@ -16,7 +16,7 @@
   loop (capture → label → train → infer). Accuracy irrelevant here.
 - **Day 10** — detection good enough (target mAP@0.5 ≥ 0.9 on the fixed scene).
 - **Day 14** — full pipeline catches all designed error scenarios on live video.
-- **Day 17** — edge numbers in hand; know the FP16/INT8 accuracy cost.
+- **Day 17** — edge numbers in hand; know the FP16 accuracy cost.
 
 ## Data collection guidance
 

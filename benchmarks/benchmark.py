@@ -4,7 +4,7 @@
     python -m benchmarks.benchmark --weights best.engine --runs 200 --device 0
 
 Records to benchmarks/results/<name>.json so desktop vs Jetson vs OAK-D and
-FP32 vs FP16 vs INT8 can be compared side by side. Accuracy (mAP) is measured
+FP32 vs FP16 can be compared side by side. Accuracy (mAP) is measured
 separately with `YOLO(weights).val(data=...)`.
 """
 

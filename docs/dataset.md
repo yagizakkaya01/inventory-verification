@@ -44,3 +44,7 @@ python -m scripts.build_dataset
 
 `inventory-yolo11s` (200 epochs) — test-set mAP@50 **0.94**
 (tabanca 0.99, sarjor 0.92, tufek 0.90). Weights are in the same release.
+
+`inventory-yolo11n` (150 epochs, `configs/train_nano.yaml`) — test-set mAP@50
+**0.89** (tabanca 0.99, sarjor 0.91, tufek 0.75). The smaller variant deployed
+on the Jetson Nano as a TensorRT FP16 engine.
